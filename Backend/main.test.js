@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { ObjectId } = require("mongodb");
+const vercelApiHandler = require("../api/[...path]");
 const {
   AppError,
   auditWebsite,
@@ -389,6 +390,26 @@ test("health endpoint identifies the active MongoDB database", async () => {
     assert.equal(health.emailMode, process.env.EMAIL_MODE || "mock");
   } finally {
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Vercel API explains when MONGODB_URI is missing", async () => {
+  const previousUri = process.env.MONGODB_URI;
+  delete process.env.MONGODB_URI;
+  let responseBody;
+  const response = {
+    setHeader() {},
+    end(body) {
+      responseBody = JSON.parse(body);
+    },
+  };
+  try {
+    await vercelApiHandler({}, response);
+    assert.equal(response.statusCode, 503);
+    assert.match(responseBody.error, /Missing MONGODB_URI.*Vercel.*redeploy/i);
+  } finally {
+    if (previousUri === undefined) delete process.env.MONGODB_URI;
+    else process.env.MONGODB_URI = previousUri;
   }
 });
 

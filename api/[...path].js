@@ -3,6 +3,20 @@ const { createApiServer, createMongoStore } = require("../Backend/main");
 
 let apiServerPromise;
 
+function getInitializationErrorMessage(error) {
+  const message = String(error && error.message || "");
+  if (/MONGODB_URI is not configured/i.test(message)) {
+    return "Missing MONGODB_URI. Add it to the Vercel project's server environment variables, then redeploy.";
+  }
+  if (/bad auth|authentication failed/i.test(message)) {
+    return "MongoDB rejected the credentials in MONGODB_URI. Verify the Atlas database username and password.";
+  }
+  if (/ENOTFOUND|querySrv|ETIMEDOUT|ECONN|server selection timed out/i.test(message)) {
+    return "Vercel could not connect to MongoDB Atlas. Check the URI, cluster status, and Atlas Network Access settings.";
+  }
+  return "API initialization failed. Check the Vercel function logs and MongoDB server environment variables.";
+}
+
 async function initializeApiServer() {
   const uri = process.env.MONGODB_URI;
   if (!uri || uri.includes("<username>") || uri.includes("<password>") || uri.includes("<cluster-host>")) {
@@ -33,6 +47,6 @@ module.exports = async function handler(request, response) {
     console.error("Vercel API initialization failed:", error.message);
     response.statusCode = 503;
     response.setHeader("Content-Type", "application/json; charset=utf-8");
-    response.end(JSON.stringify({ error: "API unavailable. Check server environment variables and MongoDB network access." }));
+    response.end(JSON.stringify({ error: getInitializationErrorMessage(error) }));
   }
 };

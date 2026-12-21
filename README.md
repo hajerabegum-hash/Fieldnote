@@ -48,7 +48,7 @@ The GitHub Actions workflow at `.github/workflows/ci.yml` installs dependencies 
 
 The root `vercel.json` deploys `Frontend/` as static files and routes `/api/*` to a Node.js function. From the project root, deploy with the Vercel CLI (`npx vercel`, then `npx vercel --prod`) or import the repository in Vercel. Vercel uses the root `package.json` and lockfile to install the MongoDB driver.
 
-Add these server-side environment variables in the Vercel project settings before deploying:
+Add these server-side environment variables in Vercel Project Settings before deploying. Vercel does not automatically upload or read your local `.env` file:
 
 - `MONGODB_URI` and `MONGODB_DB`
 - `EMAIL_MODE`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `EMAIL_FROM`, and optionally `EMAIL_REPLY_TO`
