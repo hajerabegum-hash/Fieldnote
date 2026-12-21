@@ -25,7 +25,37 @@ const files = {
 };
 
 const server = http.createServer((request, response) => {
-  const file = files[new URL(request.url, "http://localhost").pathname];
+  const pathname = new URL(request.url, "http://localhost").pathname;
+  if (pathname === "/api" || pathname.startsWith("/api/")) {
+    const proxy = http.request({
+      hostname: "127.0.0.1",
+      port: API_PORT,
+      method: request.method,
+      path: request.url,
+      headers: { ...request.headers, host: `127.0.0.1:${API_PORT}` },
+    }, (apiResponse) => {
+      response.writeHead(apiResponse.statusCode || 502, apiResponse.headers);
+      apiResponse.pipe(response);
+    });
+    proxy.on("error", (error) => {
+      console.error("Backend API proxy failed:", error.message);
+      if (response.headersSent) {
+        response.destroy();
+        return;
+      }
+      response.writeHead(502, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
+      response.end(JSON.stringify({ error: "Backend API unavailable. Start it with npm run start:api." }));
+    });
+    request.on("aborted", () => proxy.destroy());
+    request.pipe(proxy);
+    return;
+  }
+
+  const file = files[pathname];
   if (!file) {
     response.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
     response.end("Not found");
@@ -37,8 +67,7 @@ const server = http.createServer((request, response) => {
     "Content-Security-Policy": `default-src 'self' https://cdn.tailwindcss.com https://fonts.googleapis.com https://fonts.gstatic.com; script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; connect-src 'self' http://localhost:${API_PORT} http://127.0.0.1:${API_PORT}; img-src 'self' data:`,
   });
   if (file.type.startsWith("text/html")) {
-    const html = fs.readFileSync(file.path, "utf8")
-      .replace('content="/api"', `content="http://localhost:${API_PORT}/api"`);
+    const html = fs.readFileSync(file.path, "utf8");
     response.end(html);
     return;
   }

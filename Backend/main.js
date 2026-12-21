@@ -26,9 +26,10 @@ function loadEnvFile(filePath = path.join(ROOT, ".env")) {
 }
 
 class AppError extends Error {
-  constructor(message, statusCode = 400) {
+  constructor(message, statusCode = 400, options = {}) {
     super(message);
     this.statusCode = statusCode;
+    this.retryable = options.retryable === true;
   }
 }
 
@@ -120,6 +121,27 @@ function createMongoStore(database) {
         $set: {
           state: "pending",
           mode: "live",
+          message_id: null,
+          error: null,
+          created_at: new Date().toISOString(),
+        },
+      });
+      return result.matchedCount === 1 ? emailAttempts.findOne({ audit_id: id }) : null;
+    },
+    async claimRetryableEmailAttempt(auditId) {
+      const id = toMongoId(auditId);
+      const result = await emailAttempts.updateOne({
+        audit_id: id,
+        mode: "live",
+        state: "failed",
+        $or: [
+          { retryable: true },
+          { retryable: { $exists: false }, error: { $regex: "EAUTH|535" } },
+        ],
+      }, {
+        $set: {
+          state: "pending",
+          retryable: false,
           message_id: null,
           error: null,
           created_at: new Date().toISOString(),
@@ -474,11 +496,12 @@ async function sendEmailFollowup(email, leadDetails, createTransport = nodemaile
   }
   if (!leadName) throw new AppError("A lead name is required for the email follow-up.");
   const secure = secureSetting ? secureSetting === "true" : port === 465;
+  const smtpPass = SMTP_HOST === "smtp.gmail.com" ? SMTP_PASS.replace(/\s+/g, "") : SMTP_PASS;
   const transporter = createTransport({
     host: SMTP_HOST,
     port,
     secure,
-    auth: { user: SMTP_USER, pass: SMTP_PASS },
+    auth: { user: SMTP_USER, pass: smtpPass },
     connectionTimeout: 10_000,
     greetingTimeout: 10_000,
     socketTimeout: 20_000,
@@ -501,8 +524,15 @@ async function sendEmailFollowup(email, leadDetails, createTransport = nodemaile
       ].join("\n"),
     });
   } catch (error) {
+    if (error.code === "EAUTH" || Number(error.responseCode) === 535) {
+      throw new AppError(
+        "SMTP authentication failed (EAUTH). For Gmail, use a current Google App Password (not your account password), verify SMTP_USER is the matching account, and replace any revoked password.",
+        502,
+        { retryable: true },
+      );
+    }
     const code = error.code ? ` (${error.code})` : "";
-    throw new AppError(`SMTP could not send the email${code}. Check the SMTP settings and network access.`, 502);
+    throw new AppError(`SMTP could not send the email${code}. Check the SMTP host, port, and network access.`, 502);
   }
   const acceptedRecipients = Array.isArray(info.accepted) ? info.accepted.map((address) => String(address).toLowerCase()) : [];
   if (!acceptedRecipients.includes(recipient)) {
@@ -929,11 +959,13 @@ function createApiServer(store, emailSender = sendEmailFollowup, paymentFetch = 
         return sendJson(response, 200, {
           audit: auditSummary(audit),
           emailAttempts: emailAttempts.map((attempt) => ({
-          state: attempt.state,
-          mode: attempt.mode || (attempt.state === "accepted" ? "mock" : null),
-          messageId: attempt.message_id,
-          error: attempt.error,
-          createdAt: attempt.created_at,
+            state: attempt.state,
+            mode: attempt.mode || (attempt.state === "accepted" ? "mock" : null),
+            messageId: attempt.message_id,
+            error: attempt.error,
+            retryable: attempt.retryable === true
+              || (attempt.retryable === undefined && attempt.mode === "live" && attempt.state === "failed" && /EAUTH|535/.test(attempt.error || "")),
+            createdAt: attempt.created_at,
           })),
           payments: payments.map(paymentView),
         });
@@ -944,6 +976,7 @@ function createApiServer(store, emailSender = sendEmailFollowup, paymentFetch = 
         if (!audit.email_opt_in) throw new AppError("Email follow-up requires explicit opt-in.", 403);
         const mode = getEmailMode();
         let attempt = mode === "live" ? await store.claimMockEmailAttempt(audit._id) : null;
+        if (!attempt && mode === "live") attempt = await store.claimRetryableEmailAttempt(audit._id);
         if (!attempt) {
           const previousAttempt = await store.findEmailAttemptByAuditId(audit._id);
           if (previousAttempt) throw new AppError("A send attempt is already recorded for this audit.", 409);
@@ -958,6 +991,8 @@ function createApiServer(store, emailSender = sendEmailFollowup, paymentFetch = 
             state: result.state,
             mode: result.mode,
             message_id: result.messageId,
+            retryable: false,
+            error: null,
           });
           return sendJson(response, 200, {
             state: result.state,
@@ -972,6 +1007,7 @@ function createApiServer(store, emailSender = sendEmailFollowup, paymentFetch = 
             state: "failed",
             mode,
             error: error.message.slice(0, 300),
+            retryable: error.retryable === true,
           });
           throw error;
         }

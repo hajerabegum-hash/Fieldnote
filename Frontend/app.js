@@ -55,13 +55,13 @@ function renderHistory(audits) {
     return;
   }
   historyList.innerHTML = audits.map((audit) => `
-    <button type="button" data-audit-id="${audit.id}" class="group rounded-2xl border border-sand-200 bg-white p-4 text-left shadow-card transition hover:-translate-y-0.5 hover:border-sand-300">
-      <div class="mb-3 flex items-center justify-between gap-2">${stateBadge(audit.auditState)}<span class="text-[10px] text-stone-400">#${audit.id}</span></div>
-      <p class="truncate text-sm font-semibold text-ink-800">${escapeHtml(audit.title || audit.inputUrl)}</p>
-      <p class="mt-1 truncate text-xs text-stone-500">${escapeHtml(audit.finalUrl || audit.inputUrl)}</p>
+    <button type="button" data-audit-id="${audit.id}" class="group min-w-0 overflow-hidden rounded-2xl border border-sand-200 bg-white p-4 text-left shadow-card transition hover:-translate-y-0.5 hover:border-sand-300">
+      <div class="mb-3 flex min-w-0 items-center justify-between gap-2">${stateBadge(audit.auditState)}<span class="min-w-0 max-w-[45%] truncate text-[10px] text-stone-400">#${audit.id}</span></div>
+      <p class="min-w-0 truncate text-sm font-semibold text-ink-800">${escapeHtml(audit.title || audit.inputUrl)}</p>
+      <p class="mt-1 min-w-0 truncate text-xs text-stone-500">${escapeHtml(audit.finalUrl || audit.inputUrl)}</p>
       <div class="mt-3 flex flex-wrap gap-2 text-[10px]"><span class="rounded-full bg-sand-100 px-2.5 py-1 text-stone-600">Email · ${audit.latestEmailState ? escapeHtml(stateLabel(audit.latestEmailState, audit.latestEmailMode || emailMode)) : "not sent"}</span><span class="rounded-full bg-sand-100 px-2.5 py-1 text-stone-600">Payment · ${audit.latestPaymentState ? escapeHtml(audit.latestPaymentState) : "none"}</span></div>
-      <div class="mt-4 flex items-center justify-between border-t border-sand-100 pt-3 text-[10px] text-stone-400">
-        <span>${escapeHtml(audit.leadName)}</span><span>${escapeHtml(audit.createdAt)}</span>
+      <div class="mt-4 flex min-w-0 items-center justify-between gap-2 border-t border-sand-100 pt-3 text-[10px] text-stone-400">
+        <span class="min-w-0 truncate">${escapeHtml(audit.leadName)}</span><span class="shrink-0">${escapeHtml(audit.createdAt)}</span>
       </div>
     </button>`).join("");
 }
@@ -106,17 +106,23 @@ function renderDetails(data) {
   const previousAttemptWasMock = previousEmailAttempt
     && (previousEmailAttempt.mode === "mock" || (!previousEmailAttempt.mode && previousEmailAttempt.state === "accepted"))
     && ["accepted", "simulated"].includes(previousEmailAttempt.state);
+  const canRetryFailedEmail = emailMode === "live"
+    && previousEmailAttempt
+    && previousEmailAttempt.state === "failed"
+    && previousEmailAttempt.retryable === true;
   const canSendEmail = audit.emailOptIn
-    && (!previousEmailAttempt || (emailMode === "live" && previousAttemptWasMock));
-  const emailButtonLabel = previousEmailAttempt && !previousAttemptWasMock
-    ? "One live attempt recorded"
-    : previousAttemptWasMock && emailMode === "mock"
-      ? "Simulation recorded · switch to live to send"
-      : previousAttemptWasMock
-        ? "Send live thank-you email"
-        : emailMode === "mock"
-          ? "Simulate thank-you email"
-          : "Send thank-you email";
+    && (!previousEmailAttempt || canRetryFailedEmail || (emailMode === "live" && previousAttemptWasMock));
+  const emailButtonLabel = canRetryFailedEmail
+    ? "Retry email after fixing SMTP settings"
+    : previousEmailAttempt && !previousAttemptWasMock
+      ? "One live attempt recorded"
+      : previousAttemptWasMock && emailMode === "mock"
+        ? "Simulation recorded · switch to live to send"
+        : previousAttemptWasMock
+          ? "Send live thank-you email"
+          : emailMode === "mock"
+            ? "Simulate thank-you email"
+            : "Send thank-you email";
   const nameParts = String(audit.leadName || "").trim().split(/\s+/);
   const firstName = nameParts.shift() || "";
   const lastName = nameParts.join(" ");

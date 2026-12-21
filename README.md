@@ -26,7 +26,7 @@ npm run start:api
 npm run start:frontend
 ```
 
-Open <http://localhost:5173>. The API listens at <http://localhost:3001>. The API connects to the configured MongoDB database at startup and creates its indexes automatically. Check <http://localhost:3001/api/health> for the active database name. In Atlas, select that database (default `fieldnote`), open the `audits` collection, and refresh. Audit records, email attempts, and payments are stored in the `audits`, `email_attempts`, and `payments` collections.
+Open <http://localhost:5173>. The API listens at <http://localhost:3001> and is also available through the frontend's same-origin `/api` proxy, for example <http://localhost:5173/api/health>. The API connects to the configured MongoDB database at startup and creates its indexes automatically. In Atlas, select that database (default `fieldnote`), open the `audits` collection, and refresh. Audit records, email attempts, and payments are stored in the `audits`, `email_attempts`, and `payments` collections.
 
 To insert one fictional audit record into an empty database, run:
 
@@ -61,7 +61,7 @@ Do not upload `.env` to source control or expose secrets in frontend variables. 
 - Fetches a public HTTP(S) page server-side and reports final URL, HTTP status, title, meta description, canonical URL, first H1, and Open Graph title/description. Missing fields are shown as “Not found.”
 - Saves audit successes and fetch failures in MongoDB. The history list opens the persisted details.
 - Captures a lead and validates an email address. Email follow-up requires a separate explicit opt-in and an explicit send action.
-- Enforces at most one email follow-up attempt per audit.
+- Prevents duplicate email sends; an SMTP authentication rejection can be retried after credentials are corrected because the server rejected that send.
 - Shows the fixed-price extended audit offer (QAR 49) and a payment state. Local mock checkout can simulate signed `paid`/`failed` notifications.
 - Provides one LinkedIn post and one email follow-up draft. Each draft names its audience, call to action, and metric; neither draft is sent automatically.
 - Uses Tailwind utility classes and a warm nude/sand, clay, and olive palette.
@@ -72,11 +72,11 @@ Do not upload `.env` to source control or expose secrets in frontend variables. 
 
 `EMAIL_MODE=mock` is the default. Mock attempts are recorded in MongoDB but do not contact an SMTP server or send email.
 
-To enable live email, set `EMAIL_MODE=live` and configure SMTP values in the root `.env` locally and in Vercel Project Settings for deployment. For Gmail, the backend can infer `smtp.gmail.com` from a Gmail `SMTP_USER` and defaults `EMAIL_FROM` to that account; other providers need an explicit `SMTP_HOST`. Use an SMTP account or relay with permission to send from the configured sender; use a provider-issued app password or SMTP password, not your personal account password. Keep all SMTP credentials server-side. The backend sends a personalized plain-text thank-you only after explicit opt-in and a deliberate send action, with at most one attempt per audit.
+To enable live email, set `EMAIL_MODE=live` and configure SMTP values in the root `.env` locally and in Vercel Project Settings for deployment. For Gmail, the backend can infer `smtp.gmail.com` from a Gmail `SMTP_USER` and defaults `EMAIL_FROM` to that account; other providers need an explicit `SMTP_HOST`. Use an SMTP account or relay with permission to send from the configured sender; use a provider-issued app password or SMTP password, not your personal account password. Keep all SMTP credentials server-side. The backend sends a personalized plain-text thank-you only after explicit opt-in and a deliberate send action.
 
-A mock attempt is not a real email and may be promoted to one live attempt after `EMAIL_MODE=live` is configured. A completed or failed live attempt is not automatically retried, to avoid accidentally sending duplicates.
+A mock attempt is not a real email and may be promoted to a live attempt after `EMAIL_MODE=live` is configured. Accepted messages and other failed live attempts are not retried, to avoid accidentally sending duplicates. An SMTP authentication rejection (`EAUTH` or response `535`) is marked retryable; correct the SMTP credentials before using the retry action.
 
-For Gmail, use `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=465`, and `SMTP_SECURE=true`. Enable 2-Step Verification on the Google account, create a Google App Password, and use that app password as `SMTP_PASS`. Set `SMTP_USER` and `EMAIL_FROM` to the Gmail account or an authorized sender.
+For Gmail, use `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=465`, and `SMTP_SECURE=true`. Enable 2-Step Verification on the Google account, create a current Google App Password, and use that app password as `SMTP_PASS`. Set `SMTP_USER` and `EMAIL_FROM` to the Gmail account or an authorized sender. The backend removes grouping whitespace from Gmail app passwords. If you see `EAUTH`, verify that the app password belongs to the exact `SMTP_USER` account and replace any revoked or exposed credential; never use your normal Google account password.
 
 An accepted SMTP response means the SMTP server accepted the message for delivery; it does not guarantee inbox delivery. SMTP delivery and spam filtering depend on your provider and the recipient's mail system. Vercel/serverless platforms can restrict outbound SMTP ports, so check the provider's allowed ports and Vercel's current networking limits. If SMTP connections time out in production, run the Nodemailer backend on a host that permits SMTP or use an email provider's HTTP API.
 

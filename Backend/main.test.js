@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { ObjectId } = require("mongodb");
 const {
+  AppError,
   auditWebsite,
   classifyAuditResponse,
   createApiServer,
@@ -62,6 +63,22 @@ function createTestStore() {
       Object.assign(attempt, {
         state: "pending",
         mode: "live",
+        message_id: null,
+        error: null,
+        created_at: new Date().toISOString(),
+      });
+      return attempt;
+    },
+    async claimRetryableEmailAttempt(auditId) {
+      const attempt = emailAttempts.find((candidate) => candidate.audit_id.equals(auditId));
+      const claimable = attempt
+        && attempt.mode === "live"
+        && attempt.state === "failed"
+        && (attempt.retryable === true || (attempt.retryable === undefined && /EAUTH|535/.test(attempt.error || "")));
+      if (!claimable) return null;
+      Object.assign(attempt, {
+        state: "pending",
+        retryable: false,
         message_id: null,
         error: null,
         created_at: new Date().toISOString(),
@@ -273,7 +290,7 @@ test("Gmail SMTP defaults use the authenticated account as host and sender when 
   try {
     process.env.EMAIL_MODE = "live";
     process.env.SMTP_USER = "sender@gmail.com";
-    process.env.SMTP_PASS = "test-app-password";
+    process.env.SMTP_PASS = "test app-password";
     for (const key of ["SMTP_HOST", "SMTP_PORT", "SMTP_SECURE", "EMAIL_FROM"]) delete process.env[key];
 
     await sendEmailFollowup("lead@example.com", {
@@ -292,7 +309,43 @@ test("Gmail SMTP defaults use the authenticated account as host and sender when 
     assert.equal(capturedConfig.host, "smtp.gmail.com");
     assert.equal(capturedConfig.port, 465);
     assert.equal(capturedConfig.secure, true);
+    assert.equal(capturedConfig.auth.pass, "testapp-password");
     assert.equal(capturedMail.from, "sender@gmail.com");
+  } finally {
+    for (const key of keys) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+  }
+});
+
+test("Gmail authentication failures explain App Password requirements and are retryable", async () => {
+  const keys = ["EMAIL_MODE", "SMTP_HOST", "SMTP_PORT", "SMTP_SECURE", "SMTP_USER", "SMTP_PASS", "EMAIL_FROM"];
+  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  try {
+    process.env.EMAIL_MODE = "live";
+    process.env.SMTP_USER = "sender@gmail.com";
+    process.env.SMTP_PASS = "test-app-password";
+    for (const key of ["SMTP_HOST", "SMTP_PORT", "SMTP_SECURE", "EMAIL_FROM"]) delete process.env[key];
+
+    await assert.rejects(
+      sendEmailFollowup("lead@example.com", {
+        leadName: "Avery Sample",
+        websiteUrl: "https://example.com/",
+      }, () => ({
+        async sendMail() {
+          const error = new Error("Invalid login");
+          error.code = "EAUTH";
+          error.responseCode = 535;
+          throw error;
+        },
+      })),
+      (error) => {
+        assert.match(error.message, /Google App Password/);
+        assert.equal(error.retryable, true);
+        return true;
+      },
+    );
   } finally {
     for (const key of keys) {
       if (previous[key] === undefined) delete process.env[key];
@@ -379,6 +432,50 @@ test("email sends require saved opt-in and mock sends are recorded", async () =>
     assert.equal(liveResult.mode, "live");
     assert.equal((await store.findEmailAttemptsByAuditId(audit._id)).length, 1);
     assert.equal((await store.findEmailAttemptsByAuditId(audit._id))[0].mode, "live");
+
+    const repeated = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    assert.equal(repeated.status, 409);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    if (previousMode === undefined) delete process.env.EMAIL_MODE;
+    else process.env.EMAIL_MODE = previousMode;
+  }
+});
+
+test("SMTP authentication failures can be retried after credentials are corrected", async () => {
+  const previousMode = process.env.EMAIL_MODE;
+  process.env.EMAIL_MODE = "live";
+  const store = createTestStore();
+  let sendCount = 0;
+  const server = createApiServer(store, async () => {
+    sendCount += 1;
+    if (sendCount === 1) {
+      throw new AppError("SMTP authentication failed (EAUTH).", 502, { retryable: true });
+    }
+    return { state: "accepted", messageId: "smtp-email-id", mode: "live" };
+  });
+  try {
+    const audit = await store.insertAudit({
+      input_url: "https://example.com/",
+      lead_name: "Sample",
+      lead_email: "sample@example.com",
+      email_opt_in: true,
+      audit_state: "complete",
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const endpoint = `http://127.0.0.1:${server.address().port}/api/audits/${audit._id.toHexString()}/email`;
+
+    const failed = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    assert.equal(failed.status, 502);
+    const attempt = await store.findEmailAttemptByAuditId(audit._id);
+    assert.equal(attempt.retryable, true);
+    delete attempt.retryable;
+    assert.match(attempt.error, /EAUTH/);
+
+    const retried = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    assert.equal(retried.status, 200);
+    assert.equal((await retried.json()).state, "accepted");
+    assert.equal(sendCount, 2);
 
     const repeated = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
     assert.equal(repeated.status, 409);
