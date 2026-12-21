@@ -1,0 +1,20 @@
+{
+  "name": "website-audit-lead-follow-up",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Separated frontend and MongoDB-backed API for website audits and sandbox lead follow-up.",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start:api": "node Backend/main.js",
+    "start:frontend": "node Frontend/server.js",
+    "seed": "node Backend/main.js --seed",
+    "test": "node --test Backend/*.test.js"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "mongodb": "^7.10.1",
+    "mongoose": "^9.13.6"
+  }
+}
