@@ -38,7 +38,7 @@ const server = http.createServer((request, response) => {
   });
   if (file.type.startsWith("text/html")) {
     const html = fs.readFileSync(file.path, "utf8")
-      .replace('content="http://localhost:3001/api"', `content="http://localhost:${API_PORT}/api"`);
+      .replace('content="/api"', `content="http://localhost:${API_PORT}/api"`);
     response.end(html);
     return;
   }

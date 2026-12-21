@@ -6,6 +6,7 @@ const path = require("node:path");
 const fs = require("node:fs");
 const crypto = require("node:crypto");
 const { MongoClient, ObjectId } = require("mongodb");
+const nodemailer = require("nodemailer");
 
 const ROOT = path.resolve(__dirname, "..");
 const MAX_HTML_BYTES = 1_000_000;
@@ -47,6 +48,7 @@ function paymentView(payment) {
     amount_cents: payment.amount_cents,
     currency: payment.currency,
     state: payment.state,
+    provider_status: payment.provider_status || null,
     checkout_url: payment.checkout_url,
     created_at: payment.created_at,
     updated_at: payment.updated_at,
@@ -55,14 +57,14 @@ function paymentView(payment) {
 
 function createMongoStore(database) {
   const audits = database.collection("audits");
-  const messages = database.collection("message_attempts");
+  const emailAttempts = database.collection("email_attempts");
   const payments = database.collection("payments");
 
   return {
     async initialize() {
       await Promise.all([
         audits.createIndex({ created_at: -1 }),
-        messages.createIndex({ audit_id: 1 }, { unique: true }),
+        emailAttempts.createIndex({ audit_id: 1 }, { unique: true }),
         payments.createIndex({ audit_id: 1, created_at: -1 }),
         payments.createIndex({ provider_reference: 1 }, { unique: true }),
         payments.createIndex({ processed_event_ids: 1 }, { unique: true, sparse: true }),
@@ -85,50 +87,89 @@ function createMongoStore(database) {
     async listAudits() {
       const rows = await audits.find().sort({ created_at: -1 }).limit(50).toArray();
       return Promise.all(rows.map(async (row) => {
-        const [message, payment] = await Promise.all([
-          messages.findOne({ audit_id: row._id }, { sort: { created_at: -1 } }),
+        const [emailAttempt, payment] = await Promise.all([
+          emailAttempts.findOne({ audit_id: row._id }, { sort: { created_at: -1 } }),
           payments.findOne({ audit_id: row._id }, { sort: { created_at: -1 } }),
         ]);
         return {
           ...row,
-          latest_message_state: message ? message.state : null,
+          latest_email_state: emailAttempt ? emailAttempt.state : null,
+          latest_email_mode: emailAttempt ? emailAttempt.mode || (emailAttempt.state === "accepted" ? "mock" : null) : null,
           latest_payment_state: payment ? payment.state : null,
         };
       }));
     },
-    async findMessagesByAuditId(id) {
-      return messages.find({ audit_id: toMongoId(id) }).sort({ created_at: -1 }).toArray();
+    async findEmailAttemptsByAuditId(id) {
+      return emailAttempts.find({ audit_id: toMongoId(id) }).sort({ created_at: -1 }).toArray();
     },
     async findPaymentsByAuditId(id) {
       return payments.find({ audit_id: toMongoId(id) }).sort({ created_at: -1 }).toArray();
     },
-    async hasMessageAttempt(auditId) {
-      return Boolean(await messages.findOne({ audit_id: toMongoId(auditId) }, { projection: { _id: 1 } }));
+    async findEmailAttemptByAuditId(auditId) {
+      return emailAttempts.findOne({ audit_id: toMongoId(auditId) });
     },
-    async insertMessageAttempt(auditId) {
+    async claimMockEmailAttempt(auditId) {
+      const id = toMongoId(auditId);
+      const result = await emailAttempts.updateOne({
+        audit_id: id,
+        $or: [
+          { mode: "mock", state: { $in: ["accepted", "simulated"] } },
+          { mode: { $exists: false }, state: "accepted" },
+        ],
+      }, {
+        $set: {
+          state: "pending",
+          mode: "live",
+          message_id: null,
+          error: null,
+          created_at: new Date().toISOString(),
+        },
+      });
+      return result.matchedCount === 1 ? emailAttempts.findOne({ audit_id: id }) : null;
+    },
+    async insertEmailAttempt(auditId, mode) {
       const document = {
         audit_id: toMongoId(auditId),
         state: "pending",
-        provider_message_id: null,
+        mode,
+        message_id: null,
         error: null,
         created_at: new Date().toISOString(),
       };
       try {
-        const result = await messages.insertOne(document);
+        const result = await emailAttempts.insertOne(document);
         return { ...document, _id: result.insertedId };
       } catch (error) {
-        if (error.code === 11000) throw new AppError("Only one WhatsApp test attempt is allowed per audit.", 409);
+        if (error.code === 11000) throw new AppError("A send attempt is already recorded for this audit.", 409);
         throw error;
       }
     },
-    async updateMessageAttempt(id, changes) {
-      await messages.updateOne({ _id: toMongoId(id) }, { $set: changes });
+    async updateEmailAttempt(id, changes) {
+      await emailAttempts.updateOne({ _id: toMongoId(id) }, { $set: changes });
     },
     async insertPayment(document) {
       const now = new Date().toISOString();
       const payment = { ...document, created_at: now, updated_at: now };
       const result = await payments.insertOne(payment);
       return payments.findOne({ _id: result.insertedId });
+    },
+    async findPaymentById(id) {
+      return payments.findOne({ _id: toMongoId(id) });
+    },
+    async updatePayment(id, changes) {
+      const result = await payments.updateOne(
+        { _id: toMongoId(id) },
+        { $set: { ...changes, updated_at: new Date().toISOString() } },
+      );
+      if (result.matchedCount !== 1) throw new AppError("Payment was not found.", 404);
+      return payments.findOne({ _id: toMongoId(id) });
+    },
+    async updatePendingPayment(id, changes) {
+      await payments.updateOne(
+        { _id: toMongoId(id), state: "pending" },
+        { $set: { ...changes, updated_at: new Date().toISOString() } },
+      );
+      return payments.findOne({ _id: toMongoId(id) });
     },
     async findPaymentByReference(reference) {
       return payments.findOne({ provider_reference: reference });
@@ -386,79 +427,305 @@ function classifyAuditResponse(result) {
   };
 }
 
-function normalizePhone(phone) {
-  return String(phone || "").replace(/[()\s.-]/g, "");
+function normalizeEmail(email) {
+  return String(email || "").trim().toLowerCase();
 }
 
-function isValidIndianMobile(phone) {
-  return /^\+91[6-9]\d{9}$/.test(phone);
+function isValidEmailAddress(email) {
+  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
-function getWhatsAppMode() {
-  const mode = (process.env.WHATSAPP_MODE || "mock").toLowerCase();
-  if (!["mock", "live"].includes(mode)) throw new AppError("WHATSAPP_MODE must be either mock or live.", 500);
+function getEmailMode() {
+  const mode = (process.env.EMAIL_MODE || "mock").toLowerCase();
+  if (!["mock", "live"].includes(mode)) throw new AppError("EMAIL_MODE must be either mock or live.", 500);
   return mode;
 }
 
-async function sendWhatsAppMessage(phone) {
-  if (getWhatsAppMode() !== "live") {
-    return { state: "accepted", providerMessageId: `mock-${crypto.randomUUID()}`, mode: "mock" };
+async function sendEmailFollowup(email, leadDetails, createTransport = nodemailer.createTransport) {
+  if (getEmailMode() !== "live") {
+    return { state: "simulated", messageId: `mock-${crypto.randomUUID()}`, mode: "mock" };
   }
-  const { WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_APPROVED_RECIPIENT } = process.env;
-  if (!WHATSAPP_ACCESS_TOKEN || !WHATSAPP_PHONE_NUMBER_ID || !WHATSAPP_APPROVED_RECIPIENT) {
-    throw new AppError("WhatsApp live mode is missing server-side credentials or the approved test recipient.", 503);
+  const { SMTP_USER, SMTP_PASS } = process.env;
+  const SMTP_HOST = process.env.SMTP_HOST || (
+    String(SMTP_USER || "").toLowerCase().endsWith("@gmail.com") ? "smtp.gmail.com" : ""
+  );
+  const EMAIL_FROM = process.env.EMAIL_FROM || SMTP_USER;
+  if (!SMTP_HOST || !SMTP_USER || !SMTP_PASS || !EMAIL_FROM) {
+    throw new AppError("Live email needs SMTP_USER and SMTP_PASS; set SMTP_HOST for non-Gmail accounts.", 503);
   }
-  const recipient = normalizePhone(WHATSAPP_APPROVED_RECIPIENT);
-  if (normalizePhone(phone) !== recipient) {
-    throw new AppError("Live sends are restricted to the organizer-approved test recipient.", 403);
+  const port = Number(process.env.SMTP_PORT || (SMTP_HOST === "smtp.gmail.com" ? 465 : 587));
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new AppError("SMTP_PORT must be a valid TCP port.", 503);
   }
-  const version = process.env.WHATSAPP_GRAPH_API_VERSION || "v22.0";
-  const templateName = process.env.WHATSAPP_TEMPLATE_NAME || "hello_world";
-  const languageCode = process.env.WHATSAPP_TEMPLATE_LANGUAGE || "en_US";
-  const payload = JSON.stringify({
-    messaging_product: "whatsapp",
-    recipient_type: "individual",
-    to: recipient,
-    type: "template",
-    template: { name: templateName, language: { code: languageCode } },
+  const secureSetting = String(process.env.SMTP_SECURE || "").toLowerCase();
+  if (secureSetting && !["true", "false"].includes(secureSetting)) {
+    throw new AppError("SMTP_SECURE must be true or false.", 503);
+  }
+  const recipient = normalizeEmail(email);
+  if (!isValidEmailAddress(recipient)) {
+    throw new AppError("Email follow-up requires a valid recipient email address.");
+  }
+  const leadName = String(leadDetails && leadDetails.leadName || "").trim();
+  let websiteHost;
+  try {
+    websiteHost = new URL(String(leadDetails && leadDetails.websiteUrl || "")).hostname;
+  } catch {
+    throw new AppError("A valid website URL is required for the email follow-up.");
+  }
+  if (!leadName) throw new AppError("A lead name is required for the email follow-up.");
+  const secure = secureSetting ? secureSetting === "true" : port === 465;
+  const transporter = createTransport({
+    host: SMTP_HOST,
+    port,
+    secure,
+    auth: { user: SMTP_USER, pass: SMTP_PASS },
+    connectionTimeout: 10_000,
+    greetingTimeout: 10_000,
+    socketTimeout: 20_000,
   });
-  const response = await fetch(`https://graph.facebook.com/${version}/${WHATSAPP_PHONE_NUMBER_ID}/messages`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${WHATSAPP_ACCESS_TOKEN}`, "Content-Type": "application/json" },
-    body: payload,
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const message = result.error && result.error.message ? result.error.message : "WhatsApp Cloud API rejected the request.";
-    throw new AppError(message.slice(0, 300), 502);
+  let info;
+  try {
+    info = await transporter.sendMail({
+      from: EMAIL_FROM,
+      replyTo: process.env.EMAIL_REPLY_TO || undefined,
+      to: recipient,
+      subject: "Thank you for sharing your website",
+      text: [
+        `Hi ${leadName},`,
+        "",
+        `Thank you for sharing ${websiteHost} with us. We appreciate the opportunity to review your website.`,
+        "",
+        "If you have any questions, you can reply to this email.",
+        "",
+        "You are receiving this message because you opted in to one email follow-up.",
+      ].join("\n"),
+    });
+  } catch (error) {
+    const code = error.code ? ` (${error.code})` : "";
+    throw new AppError(`SMTP could not send the email${code}. Check the SMTP settings and network access.`, 502);
+  }
+  const acceptedRecipients = Array.isArray(info.accepted) ? info.accepted.map((address) => String(address).toLowerCase()) : [];
+  if (!acceptedRecipients.includes(recipient)) {
+    throw new AppError("The SMTP server did not accept the recipient address.", 502);
   }
   return {
     state: "accepted",
-    providerMessageId: result.messages && result.messages[0] ? result.messages[0].id || null : null,
+    messageId: info.messageId || null,
     mode: "live",
   };
 }
 
 function getPaymentMode() {
   const mode = (process.env.SKIPCASH_MODE || "mock").toLowerCase();
-  if (!["mock", "live"].includes(mode)) throw new AppError("SKIPCASH_MODE must be either mock or live.", 500);
+  if (!["mock", "sandbox"].includes(mode)) throw new AppError("SKIPCASH_MODE must be either mock or sandbox.", 500);
   return mode;
 }
 
-async function createPayment(store, auditId) {
-  if (getPaymentMode() !== "mock") {
-    throw new AppError("SkipCash live checkout is not enabled. The organizer's sandbox credentials and current checkout/webhook verification details are required.", 503);
+function getSkipCashCredentials() {
+  const credentials = {
+    keyId: process.env.SKIPCASH_KEY_ID,
+    secretKey: process.env.SKIPCASH_SECRET_KEY,
+    clientId: process.env.SKIPCASH_CLIENT_ID,
+  };
+  if (Object.values(credentials).some((value) => !value)) {
+    throw new AppError("SkipCash sandbox requires SKIPCASH_KEY_ID, SKIPCASH_SECRET_KEY, and SKIPCASH_CLIENT_ID in the server environment.", 503);
   }
-  const reference = `mock_${crypto.randomUUID()}`;
-  const checkoutUrl = `http://localhost:5173/?mock-payment=${encodeURIComponent(reference)}`;
-  return paymentView(await store.insertPayment({
+  return credentials;
+}
+
+function createSkipCashAuthorization(paymentDetails, secretKey) {
+  const combinedData = [
+    `Uid=${paymentDetails.Uid}`,
+    `KeyId=${paymentDetails.KeyId}`,
+    `Amount=${paymentDetails.Amount}`,
+    `FirstName=${paymentDetails.FirstName}`,
+    `LastName=${paymentDetails.LastName}`,
+    `Phone=${paymentDetails.Phone}`,
+    `Email=${paymentDetails.Email}`,
+    `Street=${paymentDetails.Street}`,
+    `City=${paymentDetails.City}`,
+    `State=${paymentDetails.State}`,
+    `Country=${paymentDetails.Country}`,
+    `PostalCode=${paymentDetails.PostalCode}`,
+    `TransactionId=${paymentDetails.TransactionId}`,
+    `Custom1=${paymentDetails.Custom1}`,
+  ].join(",");
+  return crypto.createHmac("sha256", secretKey).update(combinedData).digest("base64");
+}
+
+function getSkipCashReturnUrl(paymentId) {
+  const appUrl = process.env.PUBLIC_APP_URL || process.env.FRONTEND_ORIGIN || "http://localhost:5173";
+  let url;
+  try {
+    url = new URL("/", appUrl);
+  } catch {
+    throw new AppError("PUBLIC_APP_URL must be a valid HTTP or HTTPS URL.", 503);
+  }
+  if (!["http:", "https:"].includes(url.protocol)) {
+    throw new AppError("PUBLIC_APP_URL must be a valid HTTP or HTTPS URL.", 503);
+  }
+  url.searchParams.set("payment-return", paymentId);
+  return url.toString();
+}
+
+function parseSkipCashAmount(value) {
+  const match = /^(\d+)(?:\.(\d{1,2}))?$/.exec(String(value || ""));
+  if (!match) return null;
+  return Number(match[1]) * 100 + Number((match[2] || "").padEnd(2, "0"));
+}
+
+async function createPayment(store, auditId, buyer = {}, providerFetch = fetch) {
+  const mode = getPaymentMode();
+  if (mode === "mock") {
+    const reference = `mock_${crypto.randomUUID()}`;
+    const checkoutUrl = `http://localhost:5173/?mock-payment=${encodeURIComponent(reference)}`;
+    return paymentView(await store.insertPayment({
+      audit_id: toMongoId(auditId),
+      provider_reference: reference,
+      amount_cents: EXTENDED_AUDIT_PRICE_CENTS,
+      currency: CURRENCY,
+      state: "pending",
+      checkout_url: checkoutUrl,
+    }));
+  }
+
+  const credentials = getSkipCashCredentials();
+  const firstName = String(buyer.firstName || "").trim();
+  const lastName = String(buyer.lastName || "").trim();
+  const phone = String(buyer.phone || "").trim();
+  const email = normalizeEmail(buyer.email);
+  if (!firstName || firstName.length > 60 || !lastName || lastName.length > 60) {
+    throw new AppError("First and last name are required for SkipCash sandbox checkout.");
+  }
+  if (!/^\+[1-9]\d{7,14}$/.test(phone)) {
+    throw new AppError("Enter an international phone number in E.164 format, such as +97455551234.");
+  }
+  if (!isValidEmailAddress(email)) throw new AppError("A valid customer email is required for SkipCash sandbox checkout.");
+  getSkipCashReturnUrl("pending");
+
+  const transactionId = crypto.randomBytes(16).toString("hex");
+  const pending = await store.insertPayment({
     audit_id: toMongoId(auditId),
-    provider_reference: reference,
+    provider_reference: `creating_${crypto.randomUUID()}`,
+    merchant_transaction_id: transactionId,
     amount_cents: EXTENDED_AUDIT_PRICE_CENTS,
     currency: CURRENCY,
-    state: "pending",
-    checkout_url: checkoutUrl,
+    state: "creating",
+    checkout_url: null,
+  });
+  const paymentDetails = {
+    Uid: crypto.randomUUID(),
+    KeyId: credentials.keyId,
+    Amount: (EXTENDED_AUDIT_PRICE_CENTS / 100).toFixed(2),
+    FirstName: firstName,
+    LastName: lastName,
+    Phone: phone,
+    Email: email,
+    Street: "",
+    City: "",
+    State: "",
+    Country: "",
+    PostalCode: "",
+    TransactionId: transactionId,
+    Custom1: "",
+    ReturnUrl: getSkipCashReturnUrl(pending._id.toHexString()),
+  };
+
+  try {
+    const response = await providerFetch("https://skipcashtest.azurewebsites.net/api/v1/payments", {
+      method: "POST",
+      headers: {
+        Authorization: createSkipCashAuthorization(paymentDetails, credentials.secretKey),
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(paymentDetails),
+      signal: AbortSignal.timeout(15_000),
+    });
+    let payload;
+    try {
+      payload = await response.json();
+    } catch {
+      throw new AppError("SkipCash sandbox returned an invalid response.", 502);
+    }
+    const result = payload && payload.resultObj;
+    if (!response.ok || payload.hasError || !result) {
+      const detail = String(payload.errorMessage || payload.error || "The provider rejected the checkout request.").slice(0, 250);
+      throw new AppError(`SkipCash sandbox checkout failed: ${detail}`, 502);
+    }
+    let checkoutUrl;
+    try {
+      checkoutUrl = new URL(result.payUrl);
+    } catch {
+      throw new AppError("SkipCash sandbox did not return a valid checkout URL.", 502);
+    }
+    if (checkoutUrl.protocol !== "https:" || checkoutUrl.hostname !== "skipcashtest.azurewebsites.net" || typeof result.id !== "string" || !result.id) {
+      throw new AppError("SkipCash sandbox returned an unexpected checkout reference or URL.", 502);
+    }
+    return paymentView(await store.updatePayment(pending._id, {
+      provider_reference: result.id,
+      checkout_url: checkoutUrl.toString(),
+      state: "pending",
+      provider_status: String(result.status || "new").toLowerCase(),
+    }));
+  } catch (error) {
+    await store.updatePayment(pending._id, {
+      state: "creation_failed",
+      provider_error: String(error.message || "Provider request failed.").slice(0, 300),
+    });
+    if (error instanceof AppError) throw error;
+    throw new AppError("Could not reach SkipCash sandbox. Check the sandbox credentials and try again.", 502);
+  }
+}
+
+async function refreshSandboxPayment(store, paymentId, providerFetch = fetch) {
+  if (getPaymentMode() !== "sandbox") {
+    throw new AppError("Payment status refresh is available only in SkipCash sandbox mode.", 404);
+  }
+  const credentials = getSkipCashCredentials();
+  const payment = await store.findPaymentById(paymentId);
+  if (!payment) throw new AppError("Payment was not found.", 404);
+  if (payment.state !== "pending") return paymentView(payment);
+
+  let response;
+  try {
+    response = await providerFetch(
+      `https://skipcashtest.azurewebsites.net/api/v1/payments/${encodeURIComponent(payment.provider_reference)}`,
+      {
+        method: "GET",
+        headers: {
+          Authorization: credentials.clientId,
+          Accept: "application/json",
+        },
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+  } catch {
+    throw new AppError("Could not reach SkipCash sandbox to verify the payment status.", 502);
+  }
+  let payload;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new AppError("SkipCash sandbox returned an invalid payment-status response.", 502);
+  }
+  const result = payload && payload.resultObj;
+  if (!response.ok || payload.hasError || !result) {
+    const detail = String(payload.errorMessage || payload.error || "The provider could not verify this payment.").slice(0, 250);
+    throw new AppError(`SkipCash sandbox status check failed: ${detail}`, 502);
+  }
+  if (
+    (result.id && result.id !== payment.provider_reference)
+    || parseSkipCashAmount(result.amount) !== payment.amount_cents
+    || result.currency !== payment.currency
+  ) {
+    throw new AppError("SkipCash payment details did not match the saved order.", 502);
+  }
+  const providerStatus = String(result.status || "").toLowerCase();
+  const state = providerStatus === "paid" ? "paid" : providerStatus === "failed" ? "failed" : "pending";
+  return paymentView(await store.updatePendingPayment(payment._id, {
+    provider_status: providerStatus,
+    ...(state === "pending" ? {} : { state }),
   }));
 }
 
@@ -508,6 +775,21 @@ async function readRawBody(request) {
 }
 
 async function readJson(request) {
+  if (request.body !== undefined && request.body !== null) {
+    if (typeof request.body === "object" && !Buffer.isBuffer(request.body)) {
+      if (Buffer.byteLength(JSON.stringify(request.body)) > 64_000) {
+        throw new AppError("Request body is too large.", 413);
+      }
+      return request.body;
+    }
+    const body = Buffer.isBuffer(request.body) ? request.body.toString("utf8") : String(request.body);
+    if (Buffer.byteLength(body) > 64_000) throw new AppError("Request body is too large.", 413);
+    try {
+      return JSON.parse(body);
+    } catch {
+      throw new AppError("Request body must be valid JSON.");
+    }
+  }
   const rawBody = await readRawBody(request);
   try {
     return JSON.parse(rawBody);
@@ -529,16 +811,18 @@ function auditSummary(row) {
     ogTitle: row.og_title,
     ogDescription: row.og_description,
     leadName: row.lead_name,
-    whatsappOptIn: Boolean(row.whatsapp_opt_in),
+    leadEmail: row.lead_email || null,
+    emailOptIn: Boolean(row.email_opt_in),
     auditState: row.audit_state,
     auditError: row.audit_error,
     createdAt: row.created_at,
-    latestMessageState: row.latest_message_state || null,
+    latestEmailState: row.latest_email_state || null,
+    latestEmailMode: row.latest_email_mode || null,
     latestPaymentState: row.latest_payment_state || null,
   };
 }
 
-function createApiServer(store) {
+function createApiServer(store, emailSender = sendEmailFollowup, paymentFetch = fetch) {
   const server = http.createServer(async (request, response) => {
     const origin = request.headers.origin;
     const frontendPort = process.env.FRONTEND_PORT || "5173";
@@ -564,7 +848,7 @@ function createApiServer(store) {
           ok: true,
           database: "mongodb",
           databaseName: process.env.MONGODB_DB || "fieldnote",
-          whatsappMode: getWhatsAppMode(),
+          emailMode: getEmailMode(),
           paymentMode: getPaymentMode(),
         });
       }
@@ -576,11 +860,11 @@ function createApiServer(store) {
             callToAction: "Try a test audit of your public website.",
             metric: "Number of completed audits that identify at least one missing metadata field.",
           },
-          whatsapp: {
-            audience: "One fictional lead who explicitly opted in to a follow-up.",
-            copy: "Hi {{name}} — your website metadata snapshot is ready. Would you like the short summary and details of the optional extended audit?",
-            callToAction: "Reply if you would like the audit summary.",
-            metric: "Opted-in test recipients who ask to see the summary.",
+          email: {
+            audience: "One lead who explicitly opted in to an email follow-up.",
+            copy: "Hi {{name}}, thank you for sharing your website. We appreciate the opportunity to review it. Reply to this email if you have any questions.",
+            callToAction: "Reply to this email with any questions.",
+            metric: "Opted-in leads who reply to the follow-up.",
           },
         });
       }
@@ -592,12 +876,12 @@ function createApiServer(store) {
         const input = await readJson(request);
         const websiteUrl = String(input.url || "").trim();
         const leadName = String(input.leadName || "").trim();
-        const leadPhone = normalizePhone(input.leadPhone);
+        const leadEmail = normalizeEmail(input.leadEmail);
         if (!websiteUrl || !leadName || leadName.length > 100) {
-          throw new AppError("Website URL and a fictional lead name (up to 100 characters) are required.");
+          throw new AppError("Website URL and lead name (up to 100 characters) are required.");
         }
-        if (!isValidIndianMobile(leadPhone)) {
-          throw new AppError("Enter a 10-digit Indian mobile number in international format, for example +919876543210.");
+        if (!isValidEmailAddress(leadEmail)) {
+          throw new AppError("Enter a valid email address.");
         }
         const { url: safeUrl } = await validateWebsiteUrl(websiteUrl);
         let result;
@@ -628,8 +912,8 @@ function createApiServer(store) {
           og_title: result.ogTitle || null,
           og_description: result.ogDescription || null,
           lead_name: leadName,
-          lead_phone: leadPhone,
-          whatsapp_opt_in: input.whatsappOptIn === true,
+          lead_email: leadEmail,
+          email_opt_in: input.emailOptIn === true,
           audit_state: auditState,
           audit_error: auditError,
         });
@@ -638,40 +922,55 @@ function createApiServer(store) {
       if (segments[0] === "api" && segments[1] === "audits" && segments.length === 3 && request.method === "GET") {
         const audit = await store.findAuditById(segments[2]);
         if (!audit) throw new AppError("Audit was not found.", 404);
-        const [messages, payments] = await Promise.all([
-          store.findMessagesByAuditId(audit._id),
+        const [emailAttempts, payments] = await Promise.all([
+          store.findEmailAttemptsByAuditId(audit._id),
           store.findPaymentsByAuditId(audit._id),
         ]);
         return sendJson(response, 200, {
           audit: auditSummary(audit),
-          messages: messages.map((message) => ({
-            state: message.state, providerMessageId: message.provider_message_id, error: message.error, createdAt: message.created_at,
+          emailAttempts: emailAttempts.map((attempt) => ({
+          state: attempt.state,
+          mode: attempt.mode || (attempt.state === "accepted" ? "mock" : null),
+          messageId: attempt.message_id,
+          error: attempt.error,
+          createdAt: attempt.created_at,
           })),
           payments: payments.map(paymentView),
         });
       }
-      if (segments[0] === "api" && segments[1] === "audits" && segments[3] === "messages" && request.method === "POST") {
+      if (segments[0] === "api" && segments[1] === "audits" && segments[3] === "email" && request.method === "POST") {
         const audit = await store.findAuditById(segments[2]);
         if (!audit) throw new AppError("Audit was not found.", 404);
-        if (!audit.whatsapp_opt_in) throw new AppError("WhatsApp follow-up requires explicit opt-in.", 403);
-        const previousAttempt = await store.hasMessageAttempt(audit._id);
-        if (previousAttempt) throw new AppError("Only one WhatsApp test attempt is allowed per audit.", 409);
-        const attempt = await store.insertMessageAttempt(audit._id);
+        if (!audit.email_opt_in) throw new AppError("Email follow-up requires explicit opt-in.", 403);
+        const mode = getEmailMode();
+        let attempt = mode === "live" ? await store.claimMockEmailAttempt(audit._id) : null;
+        if (!attempt) {
+          const previousAttempt = await store.findEmailAttemptByAuditId(audit._id);
+          if (previousAttempt) throw new AppError("A send attempt is already recorded for this audit.", 409);
+          attempt = await store.insertEmailAttempt(audit._id, mode);
+        }
         try {
-          const result = await sendWhatsAppMessage(audit.lead_phone);
-          await store.updateMessageAttempt(attempt._id, {
+          const result = await emailSender(audit.lead_email, {
+            leadName: audit.lead_name,
+            websiteUrl: audit.input_url,
+          });
+          await store.updateEmailAttempt(attempt._id, {
             state: result.state,
-            provider_message_id: result.providerMessageId,
+            mode: result.mode,
+            message_id: result.messageId,
           });
           return sendJson(response, 200, {
             state: result.state,
-            providerMessageId: result.providerMessageId,
+            messageId: result.messageId,
             mode: result.mode,
-            note: "Accepted by the provider; this does not confirm delivery.",
+            note: result.mode === "mock"
+              ? "Simulation only; no email was sent."
+              : "Accepted by the SMTP server; this does not confirm inbox delivery.",
           });
         } catch (error) {
-          await store.updateMessageAttempt(attempt._id, {
+          await store.updateEmailAttempt(attempt._id, {
             state: "failed",
+            mode,
             error: error.message.slice(0, 300),
           });
           throw error;
@@ -680,11 +979,24 @@ function createApiServer(store) {
       if (segments[0] === "api" && segments[1] === "audits" && segments[3] === "payments" && request.method === "POST") {
         const audit = await store.findAuditById(segments[2]);
         if (!audit) throw new AppError("Audit was not found.", 404);
+        const input = await readJson(request);
+        const payment = await createPayment(store, audit._id, {
+          firstName: input.firstName,
+          lastName: input.lastName,
+          phone: input.phone,
+          email: audit.lead_email,
+        }, paymentFetch);
         return sendJson(response, 201, {
-          payment: await createPayment(store, audit._id),
+          payment,
           mode: getPaymentMode(),
-          note: "SIMULATED CHECKOUT — no payment was collected.",
+          note: getPaymentMode() === "mock"
+            ? "SIMULATED CHECKOUT — no payment was collected."
+            : "SkipCash sandbox checkout created. No production payment was made.",
         });
+      }
+      if (segments[0] === "api" && segments[1] === "payments" && segments[3] === "refresh" && request.method === "POST") {
+        const payment = await refreshSandboxPayment(store, segments[2], paymentFetch);
+        return sendJson(response, 200, { payment, mode: "sandbox" });
       }
       if (segments[0] === "api" && segments[1] === "payments" && segments[3] === "mock-notify" && request.method === "POST") {
         if (getPaymentMode() !== "mock") throw new AppError("Mock notifications are disabled outside mock mode.", 404);
@@ -699,7 +1011,7 @@ function createApiServer(store) {
         return sendJson(response, 200, { payment: result.payment, duplicate: result.duplicate, mode: "mock" });
       }
       if (request.method === "POST" && url.pathname === "/api/payments/notifications") {
-        throw new AppError("Live SkipCash notifications are not configured; use local mock checkout only.", 503);
+        throw new AppError("SkipCash webhooks are not configured; sandbox payment status is verified directly with the provider.", 503);
       }
       return sendJson(response, 404, { error: "Route not found." });
     } catch (error) {
@@ -743,8 +1055,8 @@ async function start() {
           og_title: "Example Domain",
           og_description: null,
           lead_name: "Avery Sample",
-          lead_phone: "+919876543210",
-          whatsapp_opt_in: false,
+          lead_email: "avery@example.com",
+          email_opt_in: false,
           audit_state: "complete",
           audit_error: null,
         });
@@ -779,13 +1091,16 @@ module.exports = {
   auditWebsite,
   createMongoStore,
   createPayment,
+  createSkipCashAuthorization,
   classifyAuditResponse,
   extractMetadata,
   fetchPublicHtml,
   isPublicIp,
-  isValidIndianMobile,
+  isValidEmailAddress,
   processPaymentNotification,
+  refreshSandboxPayment,
   createApiServer,
+  sendEmailFollowup,
   signPaymentEvent,
   parseAttributes,
   paymentView,

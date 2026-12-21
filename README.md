@@ -26,7 +26,7 @@ npm run start:api
 npm run start:frontend
 ```
 
-Open <http://localhost:5173>. The API listens at <http://localhost:3001>. The API connects to the configured MongoDB database at startup and creates its indexes automatically. Check <http://localhost:3001/api/health> for the active database name. In Atlas, select that database (default `fieldnote`), open the `audits` collection, and refresh. Audit records, message attempts, and payments are stored in the `audits`, `message_attempts`, and `payments` collections.
+Open <http://localhost:5173>. The API listens at <http://localhost:3001>. The API connects to the configured MongoDB database at startup and creates its indexes automatically. Check <http://localhost:3001/api/health> for the active database name. In Atlas, select that database (default `fieldnote`), open the `audits` collection, and refresh. Audit records, email attempts, and payments are stored in the `audits`, `email_attempts`, and `payments` collections.
 
 To insert one fictional audit record into an empty database, run:
 
@@ -34,7 +34,7 @@ To insert one fictional audit record into an empty database, run:
 npm run seed
 ```
 
-Seed record: `https://example.com/`, lead `Avery Sample`, fictional Indian-format test phone `+919876543210`, no WhatsApp opt-in, completed audit. The phone must use `+91` followed by a valid 10-digit Indian mobile number. The seed command does not contact the website or send a message; it skips seeding if that sample audit already exists. Alternatively, submit an organizer-provided public test URL and fictional lead in the form.
+Seed record: `https://example.com/`, lead `Avery Sample`, fictional email `avery@example.com`, no email opt-in, completed audit. The seed command does not contact the website or send an email; it skips seeding if that sample audit already exists. Alternatively, submit an organizer-provided public test URL and lead in the form.
 
 To run tests:
 
@@ -44,48 +44,49 @@ npm test
 
 The GitHub Actions workflow at `.github/workflows/ci.yml` installs dependencies and runs this test command on pushes and pull requests. The tests use an in-memory store and do not require Atlas credentials. Remote CI has not been run from this local workspace.
 
+## Deploy to Vercel
+
+The root `vercel.json` deploys `Frontend/` as static files and routes `/api/*` to a Node.js function. From the project root, deploy with the Vercel CLI (`npx vercel`, then `npx vercel --prod`) or import the repository in Vercel. Vercel uses the root `package.json` and lockfile to install the MongoDB driver.
+
+Add these server-side environment variables in the Vercel project settings before deploying:
+
+- `MONGODB_URI` and `MONGODB_DB`
+- `EMAIL_MODE`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `EMAIL_FROM`, and optionally `EMAIL_REPLY_TO`
+- `SKIPCASH_MODE`, `SKIPCASH_KEY_ID`, `SKIPCASH_SECRET_KEY`, `SKIPCASH_CLIENT_ID`, and `PUBLIC_APP_URL` (only enable the sandbox mode with merchant-provided sandbox credentials)
+
+Do not upload `.env` to source control or expose secrets in frontend variables. Allow the Vercel function to connect to MongoDB Atlas using an appropriate network-access configuration and a least-privilege database user. SMTP connectivity from serverless functions depends on the platform and SMTP provider; confirm outbound access to your provider's configured port before relying on live mail. The local two-terminal server commands are for development only.
+
 ## What it does
 
 - Fetches a public HTTP(S) page server-side and reports final URL, HTTP status, title, meta description, canonical URL, first H1, and Open Graph title/description. Missing fields are shown as “Not found.”
 - Saves audit successes and fetch failures in MongoDB. The history list opens the persisted details.
-- Captures a fictional lead and validates an Indian mobile test number in `+91` format. WhatsApp follow-up requires a separate explicit opt-in and an explicit send action.
-- Enforces at most one WhatsApp test attempt per audit.
+- Captures a lead and validates an email address. Email follow-up requires a separate explicit opt-in and an explicit send action.
+- Enforces at most one email follow-up attempt per audit.
 - Shows the fixed-price extended audit offer (QAR 49) and a payment state. Local mock checkout can simulate signed `paid`/`failed` notifications.
-- Provides one LinkedIn post and one WhatsApp follow-up draft. Each draft names its audience, call to action, and metric; neither draft is sent automatically.
+- Provides one LinkedIn post and one email follow-up draft. Each draft names its audience, call to action, and metric; neither draft is sent automatically.
 - Uses Tailwind utility classes and a warm nude/sand, clay, and olive palette.
 
 ## Provider modes and blockers
 
-### WhatsApp Cloud API
+### Email with Nodemailer
 
-`WHATSAPP_MODE=mock` is the default and is visibly identified in the UI. Mock sends are recorded as accepted with a mock provider ID; they do not contact WhatsApp or a recipient.
+`EMAIL_MODE=mock` is the default. Mock attempts are recorded in MongoDB but do not contact an SMTP server or send email.
 
-The server contains the live Cloud API request for one approved template message:
+To enable live email, set `EMAIL_MODE=live` and configure SMTP values in the root `.env` locally and in Vercel Project Settings for deployment. For Gmail, the backend can infer `smtp.gmail.com` from a Gmail `SMTP_USER` and defaults `EMAIL_FROM` to that account; other providers need an explicit `SMTP_HOST`. Use an SMTP account or relay with permission to send from the configured sender; use a provider-issued app password or SMTP password, not your personal account password. Keep all SMTP credentials server-side. The backend sends a personalized plain-text thank-you only after explicit opt-in and a deliberate send action, with at most one attempt per audit.
 
-```http
-POST https://graph.facebook.com/{WHATSAPP_GRAPH_API_VERSION}/{WHATSAPP_PHONE_NUMBER_ID}/messages
-Authorization: Bearer {WHATSAPP_ACCESS_TOKEN}
-Content-Type: application/json
+A mock attempt is not a real email and may be promoted to one live attempt after `EMAIL_MODE=live` is configured. A completed or failed live attempt is not automatically retried, to avoid accidentally sending duplicates.
 
-{
-  "messaging_product": "whatsapp",
-  "recipient_type": "individual",
-  "to": "{WHATSAPP_APPROVED_RECIPIENT}",
-  "type": "template",
-  "template": {
-    "name": "{WHATSAPP_TEMPLATE_NAME}",
-    "language": { "code": "{WHATSAPP_TEMPLATE_LANGUAGE}" }
-  }
-}
-```
+For Gmail, use `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=465`, and `SMTP_SECURE=true`. Enable 2-Step Verification on the Google account, create a Google App Password, and use that app password as `SMTP_PASS`. Set `SMTP_USER` and `EMAIL_FROM` to the Gmail account or an authorized sender.
 
-For organizer-approved live verification, set `WHATSAPP_MODE=live` and supply the Meta access token, phone-number ID, approved test recipient, and an approved template name/language in the **server-only** `.env`. A live send is rejected unless the opted-in lead number exactly matches the configured approved recipient. Never use customer numbers. The `accepted` state and provider message ID do not prove delivery. No credentials are committed or sent to the browser.
+An accepted SMTP response means the SMTP server accepted the message for delivery; it does not guarantee inbox delivery. SMTP delivery and spam filtering depend on your provider and the recipient's mail system. Vercel/serverless platforms can restrict outbound SMTP ports, so check the provider's allowed ports and Vercel's current networking limits. If SMTP connections time out in production, run the Nodemailer backend on a host that permits SMTP or use an email provider's HTTP API.
 
 ### SkipCash
 
-SkipCash is explicitly in **mock mode**: the organizers have not supplied sandbox credentials, and the current developer checkout/webhook requirements were not available during this implementation. The prototype therefore does not call SkipCash and never collects card details. Creating an order persists a mock provider reference and `pending` state; the two “Simulate” buttons exercise a local signed notification and state transition only. This is not a SkipCash checkout.
+`SKIPCASH_MODE=mock` is the default and does not contact SkipCash. To use the provider's **sandbox**, obtain the sandbox `KeyId`, secret key, and client ID from your SkipCash merchant account, then set `SKIPCASH_MODE=sandbox`, `SKIPCASH_KEY_ID`, `SKIPCASH_SECRET_KEY`, `SKIPCASH_CLIENT_ID`, and `PUBLIC_APP_URL` in the server environment. The backend signs payment creation requests and calls only SkipCash's documented sandbox host; no production payment endpoint is configured. The customer enters first/last name and an international E.164 phone number at checkout.
 
-Before enabling a real adapter, obtain the organizer-provided sandbox credentials and confirm the current SkipCash documentation for checkout request authentication, hosted-checkout response/redirect fields, notification signature verification, and status lookup. Implement those exact request and verification rules server-side, persist the provider's reference, make verified notification processing idempotent, and verify payment status with the provider as documented. A browser return must never mark an order paid. Live SkipCash is intentionally not exposed by this prototype.
+The app opens the provider-hosted sandbox checkout; it does not collect card details. When the customer returns, the backend retrieves the payment using the provider's documented status endpoint and client ID, checks the returned ID, amount, and currency against the saved order, and only then updates the state. You can also refresh a pending payment manually. Browser query parameters alone never mark an order as paid. No unverified webhook handler is enabled.
+
+The implementation follows SkipCash's [official API integration guide](https://dev.skipcash.app/doc/api-integration/) and [Node.js example](https://dev.skipcash.app/doc/api-integration/nodejs/). Keep sandbox credentials private and server-side. The merchant must provide sandbox credentials; tests use a mocked provider and never send a real request. Production payment support is intentionally not enabled.
 
 ## Security and known limitations
 
@@ -96,24 +97,25 @@ Before enabling a real adapter, obtain the organizer-provided sandbox credential
 - There is no authentication or rate limiting; run locally with fictional data only.
 - Tailwind is loaded from its Play CDN for this lightweight prototype; internet access is needed for styling/fonts.
 - Local mock payment notifications use a fixed, mock-only key. They are for demonstrating the workflow and are not a production webhook configuration.
+- Historical WhatsApp data in `message_attempts` and audit records containing only phone numbers are not migrated to email. Those records remain unchanged and cannot send email because they have no saved email opt-in.
 - Existing records in the old SQLite file are not copied automatically. They remain in `Backend/.data/audits.sqlite`; new application records are saved to MongoDB.
 
 ## Architecture
 
 - `Frontend/` — Tailwind-styled browser UI and a small static development server (`:5173`).
-- `Backend/main.js` — JSON API, server-side public-page fetcher, WhatsApp adapter, payment mock, and MongoDB persistence (`:3001`).
+- `Backend/main.js` — JSON API, server-side public-page fetcher, Nodemailer SMTP adapter, SkipCash sandbox/mock adapter, and MongoDB persistence (`:3001`).
 - `Backend/main.test.js` — focused tests for metadata extraction, audit result mapping, URL blocking, and payment notification idempotency/signature validation.
-- MongoDB collections — `audits`, `message_attempts`, and `payments`; indexes are created at backend startup.
+- MongoDB collections — `audits`, `email_attempts`, and `payments`; indexes are created at backend startup.
 
 ## Acceptance checklist
 
 - [x] URL audit and all requested metadata fields, with missing-value labels.
 - [x] Redirect/DNS-aware SSRF protections, timeout, response-size and redirect limits.
 - [x] Durable MongoDB audit history and detail view.
-- [x] Fictional lead, test phone and explicit WhatsApp opt-in.
-- [x] Server-side official WhatsApp Cloud API request shape with approved-recipient guard; mock mode is distinct.
-- [x] Fixed-price extended-audit offer; local mock payment and signed, idempotent notification transition. Live SkipCash blocked and disclosed.
-- [x] Drafts for LinkedIn and WhatsApp, each with audience, CTA and metric.
+- [x] Lead email validation and explicit email opt-in.
+- [x] Server-side Nodemailer SMTP send to the opted-in email address; mock mode is distinct.
+- [x] Fixed-price extended-audit offer; local mock payment and optional SkipCash sandbox checkout with provider-side status verification.
+- [x] Drafts for LinkedIn and email, each with audience, CTA and metric.
 - [x] `.env.example`, automated tests, and CI workflow.
 
 ## AI work log
@@ -121,6 +123,6 @@ Before enabling a real adapter, obtain the organizer-provided sandbox credential
 - **Tools used:** Copilot SDK in VS Code, Node.js built-in APIs, MongoDB Node.js driver, and GitHub Actions.
 - **Planning/delegation:** reviewed the supplied PDF and implemented Application A only; frontend and backend are kept in separate directories and run separately. No agents were delegated work.
 - **Representative prompts:** “Build the first project in the PDF with a separated frontend and backend, Tailwind, and nude color shades.” “Ensure the server-side audit rejects private destinations and verifies payment notifications idempotently.”
-- **Correction/rejection:** did not present a WhatsApp share link or a mock payment as a real provider integration. Because no approved WhatsApp test setup or SkipCash sandbox details were supplied, both gaps are labeled and mock behavior is explicit.
-- **Verification:** `npm test` covers metadata extraction, audit response mapping, URL restrictions, and payment signature/replay handling. The local CI workflow is configured; no remote CI run is claimed.
+- **Correction/rejection:** did not present a mock email or payment as a real provider integration. SMTP credentials were not supplied, so email mock behavior remains explicit. SkipCash sandbox mode is implemented, but mock remains the default until merchant credentials are configured.
+- **Verification:** `npm test` covers metadata extraction, audit response mapping, URL restrictions, mock payment notification idempotency, and the SkipCash sandbox checkout/status flow with a mocked provider. No external sandbox request or remote CI run is claimed.
 - **Approximate active time:** not measured in this generated workspace.
