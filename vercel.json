@@ -2,6 +2,12 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
   "outputDirectory": "Frontend",
+  "rewrites": [
+    {
+      "source": "/payment/return",
+      "destination": "/"
+    }
+  ],
   "functions": {
     "api/**/*.js": {
       "maxDuration": 30

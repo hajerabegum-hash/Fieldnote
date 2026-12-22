@@ -98,13 +98,18 @@
                   <input id="lead-name" name="leadName" type="text" maxlength="100" placeholder="e.g. Alex Sample" required class="w-full rounded-xl border border-sand-200 bg-sand-50 px-4 py-3 text-sm placeholder:text-stone-400" />
                 </label>
                 <label class="block">
-                  <span class="mb-1.5 block text-xs font-semibold text-ink-700">Email address</span>
+                  <span class="mb-1.5 block text-xs font-semibold text-ink-700">Email address (for payment receipts)</span>
                   <input id="lead-email" name="leadEmail" type="email" inputmode="email" autocomplete="email" maxlength="254" placeholder="alex@example.com" required class="w-full rounded-xl border border-sand-200 bg-sand-50 px-4 py-3 text-sm placeholder:text-stone-400" />
+                </label>
+                <label class="block sm:col-span-2">
+                  <span class="mb-1.5 block text-xs font-semibold text-ink-700">WhatsApp phone number</span>
+                  <input id="lead-phone" name="leadPhone" type="tel" inputmode="tel" autocomplete="tel" placeholder="+97455551234" required class="w-full rounded-xl border border-sand-200 bg-sand-50 px-4 py-3 text-sm placeholder:text-stone-400" />
+                  <span class="mt-1 block text-[11px] text-stone-500">Include the country code in international format, for example +97455551234.</span>
                 </label>
               </div>
               <label class="flex cursor-pointer items-start gap-3 rounded-xl border border-sand-200 bg-sand-50 px-4 py-3">
-                <input id="email-opt-in" type="checkbox" class="mt-0.5 h-4 w-4 accent-[#77806a]" />
-                <span><span class="block text-xs font-semibold text-ink-800">The lead explicitly opts in to one email follow-up</span><span class="mt-1 block text-[11px] leading-4 text-stone-500">Send only with the lead’s permission. No email is sent until you press the send button. Mock mode never contacts anyone.</span></span>
+                <input id="whatsapp-opt-in" type="checkbox" class="mt-0.5 h-4 w-4 accent-[#77806a]" />
+                <span><span class="block text-xs font-semibold text-ink-800">The lead explicitly opts in to one WhatsApp follow-up</span><span class="mt-1 block text-[11px] leading-4 text-stone-500">Send only with the lead’s permission. No WhatsApp message is sent until you press the send button. Mock mode never contacts anyone.</span></span>
               </label>
               <div class="flex flex-wrap items-center gap-3 pt-1">
                 <button id="submit-audit" type="submit" class="rounded-xl bg-ink-800 px-5 py-3 text-sm font-semibold text-white transition hover:bg-ink-700 disabled:cursor-wait disabled:opacity-60">Run website audit <span class="ml-2">↗</span></button>

@@ -1,5 +1,10 @@
 const { MongoClient } = require("mongodb");
-const { createApiServer, createMongoStore } = require("../Backend/main");
+const {
+  createApiServer,
+  createMongoStore,
+  getPaymentMode,
+  validateSkipCashConfiguration,
+} = require("../Backend/main");
 
 let apiServerPromise;
 
@@ -22,6 +27,7 @@ async function initializeApiServer() {
   if (!uri || uri.includes("<username>") || uri.includes("<password>") || uri.includes("<cluster-host>")) {
     throw new Error("MONGODB_URI is not configured.");
   }
+  if (getPaymentMode() !== "mock") validateSkipCashConfiguration();
 
   const client = new MongoClient(uri, {
     appName: "fieldnote-website-audit",

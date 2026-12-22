@@ -21,6 +21,7 @@ if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535 || !Number.isInteger(API
 }
 const files = {
   "/": { path: path.join(__dirname, "index.html"), type: "text/html; charset=utf-8" },
+  "/payment/return": { path: path.join(__dirname, "index.html"), type: "text/html; charset=utf-8" },
   "/app.js": { path: path.join(__dirname, "app.js"), type: "text/javascript; charset=utf-8" },
 };
 
